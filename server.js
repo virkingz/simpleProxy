@@ -294,7 +294,11 @@ function parseCookies(header) {
   for (const part of header.split(';')) {
     const i = part.indexOf('=');
     if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    const k = part.slice(0, i).trim();
+    const raw = part.slice(i + 1).trim();
+    // decodeURIComponent 遇到不完整的百分号转义（如 "%"、"%" 后非十六进制）会抛异常。
+    // 直接抛出会冒泡成 500 —— 而这里只是读网关自己的会话 ID，不能因畸形 Cookie 崩掉。
+    try { out[k] = decodeURIComponent(raw); } catch { out[k] = raw; }
   }
   return out;
 }
@@ -316,12 +320,6 @@ function getSession(req, res, create = false) {
   return s || null;
 }
 
-// 只读 sid（不创建会话）
-function readSid(req) {
-  const m = /(?:^|;\s*)_gate_sid=([^;]+)/.exec(String(req.headers.cookie || ''));
-  return m ? m[1] : null;
-}
-
 setInterval(() => {
   const now = Date.now();
   for (const [sid, s] of sessions) {
@@ -338,6 +336,9 @@ function normalizeTarget(input) {
   if (!input) return null;
   let raw = String(input).trim();
   if (!raw) return null;
+  // 长度上限：正常地址远短于此。防止超长输入被当成合法目标存入
+  // （会写进 SQLite、并可能被拼进 Host 头 → 触发 HTTP 层 431/连接异常）。
+  if (raw.length > 2048) return null;
   if (!/^[a-z]+:\/\//i.test(raw)) raw = 'http://' + raw;
 
   let u;
@@ -350,6 +351,8 @@ function normalizeTarget(input) {
 
   const host = u.hostname;
   if (!host) return null;
+  // 主机名长度上限（DNS 规范单标签 63、全名 253；这里放宽到 255 足够）
+  if (host.length > 255) return null;
   // 只允许 IP 或内网/域名形式，禁止空格等异常字符
   if (!/^[A-Za-z0-9._:\-]+$/.test(host)) return null;
 
@@ -998,11 +1001,15 @@ app.patch(BASE + '/api/sites/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-/* --- 逃生舱：退出请求判定 --- */
+/* --- 退出请求判定（服务端能力，唯一退出入口）--- */
 // 两种触发方式：
-//   ?_gate_exit=...   —— 注入脚本跳转、或 502 页面链接、或用户手动
-//   /_gate/exit       —— 保留路径式入口（可直接在地址栏敲）
-// 只认 GET（避免误伤 POST 数据），且只认「令牌」这一个参数名，不会与目标站点冲突太多。
+//   ?_gate_exit=<任意值>  —— 在地址栏当前 URL 后追加即可
+//   /_gate/exit           —— 路径式入口（可直接在地址栏敲，BASE 即 /_gate）
+// 设计取舍：
+//   · 只认 GET/HEAD —— 避免误伤表单 POST；
+//   · 对所有路径生效（包括子路径/接口路径），这样**任何页面**都能退出去；
+//   · 参数名带 `_gate_` 前缀，与被代理站点的自有参数冲突概率极低。
+// 注意：命中后请求不会转发给目标 —— 这是刻意的，退出是网关自己的行为。
 function isExitRequest(req) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return false;
   const { path: p, query } = splitUrl(req.url || '');
@@ -1116,8 +1123,32 @@ ${hint ? `<p style="color:#b45309;background:#fffbeb;border:1px solid #fde68a;bo
 /* ------------------------------------------------------------------ *
  * 启动
  * ------------------------------------------------------------------ */
+/* ---- 全局异常兜底 ----
+ * 没有这一段时，任何**未捕获**异常都会让 Node 进程直接退出 —— 对一个长期在线的
+ * 网关来说是不可接受的（一次边缘情况就能把服务打挂，且容器重启期间所有代理中断）。
+ * 这里记录日志后**不退出**：让进程继续服务其它请求。
+ * 说明：这是「保命」措施，不替代正常的错误处理（每个请求路径已各自 try/catch）。
+ */
+process.on('uncaughtException', (err) => {
+  console.error('[fatal] uncaughtException:', err && err.stack ? err.stack : err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[fatal] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
+});
+
 const server = http.createServer(app);
 server.on('upgrade', handleUpgrade);
+
+/* ---- 服务端超时（防慢连接/半开连接长期占用）----
+ * keepAliveTimeout 略大于常见反代（如 60s）以配合连接复用；
+ * headersTimeout 必须 > keepAliveTimeout，否则 Node 会告警/异常。
+ * requestTimeout=0 表示不限制「单个请求的处理时长」—— 代理目标是长连接/大文件时
+ * 需要这个，超时交给 TCP 与上游自身控制。
+ */
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 70000;
+server.requestTimeout = 0;
+
 server.listen(PORT, () => {
   console.log(`[intranet-gateway] listening on :${PORT}`);
   console.log(`[intranet-gateway] data dir: ${DATA_DIR}`);
