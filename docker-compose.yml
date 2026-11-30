@@ -50,7 +50,8 @@ services:
       PROXY_LOG: "${PROXY_LOG:-false}"
       # 目标做防盗链/Host 校验而返回 403 时保持默认；设为 "false" 可 A/B 对比
       STRIP_CLIENT_HEADERS: "${STRIP_CLIENT_HEADERS:-true}"
-      # 前面套 CDN 时必须保持默认值（禁止共享缓存），否则 404 会被 CDN 缓存固化
+      # 前面套 CDN 时必须保持默认值（禁止共享缓存），否则 404 会被 CDN 缓存固化。
+      # 不套 CDN 时可放宽为 "private, max-age=600" 让静态资源在浏览器本地缓存，加速重复访问。
       CACHE_CONTROL: "${CACHE_CONTROL:-private, no-store, max-age=0, must-revalidate}"
       # 把「指向目标自身的绝对地址」改写成相对路径（默认开）。
       # 目标按 Host 头拼绝对 URL 时，页面里会出现内网地址（172.17.0.1:7023）→ 浏览器连不上 → 图片全破。

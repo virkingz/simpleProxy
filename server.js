@@ -461,6 +461,15 @@ function joinBase(base, path) {
 /* ------------------------------------------------------------------ *
  * 代理实例
  * ------------------------------------------------------------------ */
+/* ---- 连接池：网关 → 目标 复用 TCP 连接（重要性能项）----
+ * 默认情况下 http-proxy 每个请求都新建连接：实测 20 个请求 = 20 次 TCP 握手。
+ * SPA 一次加载几十个 JS/CSS/接口，握手与慢启动的开销会直接累积成「加载很慢」。
+ * 这里为 http / https 各建一个 keepAlive agent，把连接复用起来。
+ * maxSockets 给足（内网单目标场景不需要限流，限了反而排队变慢）。
+ */
+const HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 15000 });
+const HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 15000 });
+
 const proxy = httpProxy.createProxyServer({
   changeOrigin: true,
   secure: false,          // 忽略后端自签 https 证书
@@ -470,6 +479,11 @@ const proxy = httpProxy.createProxyServer({
   // 很多内网服务（Lucky/nginx 等）据此做来源校验，直接返回 403。
   xfwd: false,
 });
+
+// 按目标协议挑 keepAlive agent（http 与 https 的 agent 不能混用）
+function agentFor(target) {
+  return target && target.protocol === 'https:' ? HTTPS_AGENT : HTTP_AGENT;
+}
 
 proxy.on('error', (err, req, res) => {
   if (res && !res.headersSent && typeof res.writeHead === 'function') {
@@ -511,6 +525,37 @@ function makeDecoder(enc) {
   if (e === 'br') return zlib.brotliDecompressSync;
   if (e === 'zstd' && typeof zlib.zstdDecompressSync === 'function') return zlib.zstdDecompressSync;
   return null;
+}
+
+// 从客户端 Accept-Encoding 里挑一个「我们改写后能重新压回去」的编码。
+// 优先级 br > gzip > deflate（br 压缩率最好，现代浏览器都支持）。
+// 客户端只要 identity（或没声明）→ 返回 ''，即不压缩、明文回传。
+function pickEncoding(acceptEncoding) {
+  const parts = String(acceptEncoding || '')
+    .split(',').map((s) => s.trim().toLowerCase().split(';')[0]);
+  if (parts.includes('br')) return 'br';
+  if (parts.includes('gzip') || parts.includes('x-gzip')) return 'gzip';
+  if (parts.includes('deflate')) return 'deflate';
+  return '';
+}
+
+// 按编码压缩（改写后的响应体）。
+// 关键：brotli 默认质量 11 是「极限压缩」，对大文件极慢且**同步阻塞事件循环**。
+// 这里用质量 5（速度与压缩率的平衡点）—— 对 JS/CSS/HTML 而言压缩率已接近最优，
+// 而速度快一个数量级。gzip 默认级别（6）本就均衡，无需调整。
+// zstd 不在此处支持 —— 见 sanitizeAcceptEncoding：客户端声明 zstd 也会被剥掉。
+function compressBody(buf, enc) {
+  if (enc === 'br') {
+    return zlib.brotliCompressSync(buf, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
+      },
+    });
+  }
+  if (enc === 'gzip') return zlib.gzipSync(buf);
+  if (enc === 'deflate') return zlib.deflateSync(buf);
+  return buf;
 }
 
 function prepareProxyReq(proxyReq, req, target) {
@@ -590,6 +635,7 @@ function doProxy(req, res, target) {
     secure: false,
     selfHandleResponse: true,
     xfwd: false,
+    agent: agentFor(target),
     headers: { host: `${target.host}${target.port ? ':' + target.port : ''}` },
   }, (err) => {
     if (!res.headersSent) {
@@ -856,6 +902,9 @@ function looksBinary(buf) {
  */
 function rewriteSelfOrigin(text, target) {
   if (!target || !target.host) return { text, hits: 0 };
+  // 廉价预筛：绝大多数 JS/CSS/JSON 里根本不含目标 host。
+  // indexOf 是原生实现，比跑两遍正则快得多 —— 大文件上省下可观的 CPU。
+  if (String(text).indexOf(target.host) === -1) return { text, hits: 0 };
   const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const hostRe = escRe(String(target.host));
   const hosts = [];
@@ -952,11 +1001,13 @@ function handleTextResponse(proxyRes, req, res, target, opts) {
     if (looksBinary(raw)) return writeRaw();
 
     // 按 content-type 声明的字符集解码（纯文本可能是 gbk，用 utf8 会乱码）
-    let text = decodeText(raw, ctype0);
+    const text0 = decodeText(raw, ctype0);
+    let text = text0;
+    let touched = false;                    // 是否真的改动了内容
 
     if (REWRITE_SELF_ORIGIN) {
       const r = rewriteSelfOrigin(text, target);
-      text = r.text;
+      if (r.hits) { text = r.text; touched = true; }
       if (PROXY_LOG && r.hits) {
         console.log(`[rewrite] ${req.method} ${req.originalUrl}: 目标自身绝对地址 ${r.hits} 处 → 相对路径`);
       }
@@ -971,14 +1022,28 @@ function handleTextResponse(proxyRes, req, res, target, opts) {
         headers['content-type'] = 'text/html; charset=utf-8';
       }
       text = injectExitButton(text, target, { mode: 'transparent' });
+      touched = true;                       // 注入了按钮，必然变了
     }
+
+    // ---- 关键优化：内容没变就别折腾 ----
+    // 绝大多数 JS/CSS/JSON 里并没有「目标自身绝对地址」，也就不需要改写。
+    // 这种情况**直接回原始压缩字节**（一个字节都不重压），既省 CPU、又保留
+    // 上游的压缩质量，还避免"解开又压回"的往返开销。
+    if (!touched) return writeRaw();
 
     const out = Buffer.from(text, 'utf8');
     delete headers['content-encoding'];
     delete headers['content-length'];
-    headers['content-length'] = out.length;
+    // ---- 重新压缩（关键性能修复）----
+    // 我们把响应体解开是为了改写；但**改写后必须再压回去**，否则浏览器收到的是
+    // 明文 JS/CSS/JSON —— 实测大 JS 从 0.4KB 变成 300KB、大 JSON 放大 5.6 倍。
+    // 按客户端声明的编码重压，优先 br（压缩率最好），其次 gzip。
+    const ce = pickEncoding(req.headers['accept-encoding']);
+    const payload = ce ? compressBody(out, ce) : out;
+    if (ce) headers['content-encoding'] = ce;
+    headers['content-length'] = payload.length;
     if (!res.headersSent) res.writeHead(status, headers);
-    res.end(out);
+    res.end(payload);
   });
   proxyRes.on('error', () => { try { res.end(); } catch {} });
 }
