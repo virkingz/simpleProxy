@@ -1450,6 +1450,12 @@ function injectExitButton(html, target, opts = {}) {
   const script =
     '<script data-gate-exit="1">(function(){' +
     'if(window.__gate_exit_installed__)return;window.__gate_exit_installed__=true;' +
+    // 只在**顶层窗口**注入。被代理的应用常把每个窗口/面板做成 iframe
+    // （如 fnOS 桌面：每个应用窗口都是一个 iframe），如果每个文档都注入，
+    // 页面上会冒出多个按钮（用户看到「多个小绿点」）。
+    // 顶层与子 iframe 同源（都经网关），因此无需跨域判断，直接比窗口引用即可。
+    // 另外：顶层被注入后，子 iframe 里即便执行到这里也会因 top!==self 而跳过。
+    'try{if(window.top!==window.self)return;}catch(e){return;}' +
     'var LABEL=' + j(modeTag + ' ' + label) + ';' +
     'var ACT="退出",ARM="再点一次确认退出";' +
     'var POS=null;' +              // 会话内位置（拖动后记住，刷新即回默认；不做持久化）
