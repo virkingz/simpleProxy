@@ -480,9 +480,12 @@ const proxy = httpProxy.createProxyServer({
   xfwd: false,
 });
 
-// 按目标协议挑 keepAlive agent（http 与 https 的 agent 不能混用）
+// 按目标协议挑 keepAlive agent（http 与 https 的 agent 不能混用）。
+// ⚠️ 注意 protocol 的格式：normalizeTarget 里是 `u.protocol.replace(':', '')`，
+// 所以是 **'https'（不带冒号）**，不是 'https:'。写错会导致 https 目标配到 http agent，
+// Node 直接抛 ERR_INVALID_PROTOCOL → 落到兜底错误页显示「Server error.」。
 function agentFor(target) {
-  return target && target.protocol === 'https:' ? HTTPS_AGENT : HTTP_AGENT;
+  return target && target.protocol === 'https' ? HTTPS_AGENT : HTTP_AGENT;
 }
 
 proxy.on('error', (err, req, res) => {
@@ -675,6 +678,7 @@ function handleUpgrade(req, socket, head) {
     target: targetOrigin(s.target),
     changeOrigin: true,
     secure: false,
+    agent: agentFor(s.target),     // 与 HTTP 路径一致：https 目标必须用 HTTPS agent
     headers: { host: `${s.target.host}${s.target.port ? ':' + s.target.port : ''}` },
   });
 }
@@ -1375,10 +1379,16 @@ app.use((req, res) => {
   res.status(404).type('text/plain; charset=utf-8').send('Not found.');
 });
 
-// 兜底错误处理：不让 Express 默认错误页泄露堆栈/技术栈
+// 兜底错误处理：不让 Express 默认错误页泄露堆栈/技术栈。
+// 但要**记日志** —— 否则出问题只能看到一句 "Server error."，无从排查
+// （真实教训：agent 用了错误的 protocol 格式导致 HTTPS 目标全部 500，
+//  因为没日志，只能靠本地复现才定位到）。
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   const code = err && err.status && err.status >= 400 ? err.status : 500;
+  try {
+    console.error(`[error] ${req.method} ${req.originalUrl} -> ${code}: ${err && err.stack ? err.stack : err}`);
+  } catch {}
   res.status(code).type('text/plain; charset=utf-8').send(code === 400 ? 'Bad request.' : 'Server error.');
 });
 
