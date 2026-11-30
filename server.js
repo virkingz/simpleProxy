@@ -474,7 +474,7 @@ const proxy = httpProxy.createProxyServer({
 proxy.on('error', (err, req, res) => {
   if (res && !res.headersSent && typeof res.writeHead === 'function') {
     res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(errorPage(err.message));
+    res.end(errorPage(err.message, req && req.__gate_target));
   } else if (res && typeof res.end === 'function') {
     try { res.end(); } catch {}
   }
@@ -594,7 +594,7 @@ function doProxy(req, res, target) {
   }, (err) => {
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(errorPage(err.message));
+      res.end(errorPage(err.message, target));
     }
   });
 }
@@ -820,7 +820,7 @@ function decodeText(buf, contentType) {
 function injectableForButton(ctype) {
   const c = String(ctype || '');
   if (!c) return true;                     // 无类型：多为文本，写回前还会做二进制嗅探
-  if (/text\/html/i.test(c)) return true;
+  if (/html|xhtml/i.test(c)) return true;  // text/html、application/xhtml+xml 都由浏览器按文档渲染
   if (/^text\//i.test(c) && !/text\/css|text\/javascript|text\/event-stream/i.test(c)) return true;
   return false;
 }
@@ -830,7 +830,7 @@ function rewritableText(ctype) {
   const c = String(ctype || '').toLowerCase();
   if (!c) return true;                     // 无类型：写回前做二进制嗅探兜底
   if (/event-stream/.test(c)) return false;
-  return /^text\//.test(c) || /json|javascript|ecmascript|\+xml/.test(c);
+  return /^text\//.test(c) || /json|javascript|ecmascript|xml/.test(c);
 }
 
 // 粗略判断二进制：前 8KB 出现 NUL 即视为二进制，绝不按文本改写（防止损坏图片等）
@@ -889,7 +889,9 @@ function handleTextResponse(proxyRes, req, res, target, opts) {
   ledgerAdd(req.__gate_session, headers['set-cookie'], req.__gate_visible_path || req.url);
   const enc = String(headers['content-encoding'] || '').toLowerCase();
   const ctype0 = String(headers['content-type'] || '');
-  const isHtmlDoc = /text\/html/i.test(ctype0);
+  // 浏览器按「文档」渲染的类型：text/html、application/xhtml+xml。
+  // 这类响应不能当纯文本再包一层 HTML，否则会双重文档导致显示错乱。
+  const isHtmlDoc = /html|xhtml/i.test(ctype0);
   // 改成「收全 → 改写 → 一次性写回」后必须用 Content-Length：
   // 若同时保留上游的 transfer-encoding: chunked，会出现协议错误。
   delete headers['transfer-encoding'];
@@ -1244,10 +1246,52 @@ app.patch(BASE + '/api/sites/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+/* --- 逃生舱：退出请求判定 --- */
+// 两种触发方式：
+//   ?_gate_exit=...   —— 注入脚本跳转、或 502 页面链接、或用户手动
+//   /_gate/exit       —— 保留路径式入口（可直接在地址栏敲）
+// 只认 GET（避免误伤 POST 数据），且只认「令牌」这一个参数名，不会与目标站点冲突太多。
+function isExitRequest(req) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const { path: p, query } = splitUrl(req.url || '');
+  if (p === BASE + '/exit') return true;
+  const params = new URLSearchParams(query || '');
+  return params.has('_gate_exit');
+}
+
+// 执行退出并 302 回登录页：
+//   清会话 + 过期目标 Cookie（含 HttpOnly，靠台账）+ 清 Cookie（防浏览器缓存旧页）
+// 用 302 + Cache-Control: no-store，确保浏览器不会拿缓存的代理页顶回来。
+function doExitRedirect(req, res) {
+  const cookies = parseCookies(req.headers.cookie);
+  const sid = cookies[COOKIE_NAME];
+  const s = sid && sessions.get(sid);
+  const cleared = s ? targetClearCookies(s, req) : [];
+  if (sid) sessions.delete(sid);
+  const all = [...cleared, sessionCookie(req, '', 0)];
+  res.setHeader('Set-Cookie', all);
+  // Clear-Site-Data 让浏览器丢掉该源的 SW / Cache Storage / 各存储，
+  // 避免 PWA 缓存把旧页面顶回来（与 /api/logout 行为一致）。
+  res.setHeader('Clear-Site-Data', '"cache", "storage"');
+  res.setHeader('Cache-Control', 'no-store, max-age=0, must-revalidate');
+  // 去掉 _gate_exit 参数后回首页（避免把参数留在地址栏里）
+  return res.redirect(302, '/');
+}
+
 /* --- 根路径：有目标则代理，否则给登录页 --- */
 const indexPath = path.join(__dirname, 'public', 'index.html');
 app.use((req, res, next) => {
+  // ---- 逃生舱：?_gate_exit=任意值（或 /_gate/exit）就退出 ----
+  // 为什么必须有它：退出按钮是**注入到页面里的脚本**，只有 HTML/纯文本才有。
+  // 一旦代理返回的是浏览器原生渲染、无法注入脚本的响应（JSON、图片、PDF、XML、
+  // 视频…），页面上就没有任何「退出」入口，用户只能手动清 Cookie 才能回去。
+  // 因此把退出做成**服务端能力**：只要在地址栏 URL 后面加 ?_gate_exit=1 回车，
+  // 无论当前是什么内容类型，都能立刻清掉目标与目标 Cookie、回到登录页。
+  // 注意：这段判定必须在「/_gate/ 前缀放行」之前，否则 /_gate/exit 会被提前放行而 404。
+  if (isExitRequest(req)) return doExitRedirect(req, res);
+
   if (req.path.startsWith(BASE + '/')) return next();
+
   const s = getSession(req);
   if (s && s.target) {
     req.__gate_session = s;       // 供响应侧记录目标 Cookie 台账 / 退出时清理
@@ -1458,13 +1502,57 @@ function injectExitButton(html, target, opts = {}) {
   return html + script;
 }
 
-function errorPage(msg) {
-  return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>代理失败</title></head>
-<body style="font-family:system-ui;padding:48px;background:#f8fafc;color:#0f172a">
-<h2 style="margin:0 0 8px">无法连接到目标服务</h2>
-<p style="color:#475569;line-height:1.7">${String(msg).replace(/[<>&]/g, '')}</p>
-<p><a href="/" style="color:#2563eb">← 返回登录页</a></p>
+/* ---- 代理失败页（502）----
+ * 这个页面由网关自己生成（目标连不上时），**不走代理**，所以不会自动带上悬浮退出按钮。
+ * 而此刻会话里还记着那个不可达的目标 —— 若「返回登录页」只是跳到 "/"，
+ * 会立刻再代理到同一个坏目标、又回到本页，形成死循环（用户表现为「怎么点都退不出去」）。
+ * 因此这里做两件事：
+ *   1) 注入与正常页面完全一致的悬浮退出按钮（点它 → 清目标 → 回登录页）；
+ *   2) 文字链接也改成「先 POST /api/logout 清掉目标，再跳转」，作为按钮失效时的兜底。
+ */
+// 把 Node 的网络错误码翻译成人话 —— 502 页面直接给出「下一步该查什么」
+function proxyErrHint(msg) {
+  const m = String(msg || '');
+  if (/ECONNREFUSED/i.test(m)) return '目标端口没有服务在监听，或该服务只监听在 127.0.0.1（容器内访问不到）。请确认服务已启动、且监听 0.0.0.0。';
+  if (/ETIMEDOUT|ESOCKETTIMEDOUT/i.test(m)) return '连接超时：网络不通或被防火墙丢包。请确认网关所在机器能访问该地址。';
+  if (/ENOTFOUND|EAI_AGAIN/i.test(m)) return '主机名解析失败：请直接填 IP 地址。';
+  if (/EHOSTUNREACH|ENETUNREACH/i.test(m)) return '路由不可达：检查目标网段是否与 Docker 网段冲突（172.17~31.x），或改用 host 网络。';
+  if (/socket hang up|ECONNRESET/i.test(m)) return '连接被对端重置：目标可能只接受 HTTPS（把地址前缀改成 https://），或拒绝了该请求。';
+  return '';
+}
+
+function errorPage(msg, target) {
+  const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const label = target && target.host
+    ? esc(`${target.host}${target.port ? ':' + target.port : ''}${target.base || ''}`)
+    : '';
+  const hint = proxyErrHint(msg);
+  const html = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>代理失败</title></head>
+<body style="margin:0;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;padding:48px;background:#f8fafc;color:#0f172a">
+<h2 style="margin:0 0 8px;font-size:20px">无法连接到目标服务</h2>
+${label ? `<p style="color:#64748b;margin:0 0 10px;font-size:13px">目标：<code>${label}</code></p>` : ''}
+<p style="color:#475569;line-height:1.7;margin:0 0 20px">${esc(msg)}</p>
+${hint ? `<p style="color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.6;margin:0 0 20px">${esc(hint)}</p>` : ''}
+<p style="margin:0 0 14px"><a id="__gate_back__" href="/" style="color:#2563eb;text-decoration:none">← 退出并返回登录页</a></p>
+<p style="margin:0;color:#94a3b8;font-size:12px;line-height:1.6">
+若按钮无效，在地址栏 URL 后加 <code style="background:#f1f5f9;padding:1px 5px;border-radius:4px">?_gate_exit=1</code> 回车也可退出。</p>
+<script>
+(function(){
+  var a=document.getElementById('__gate_back__');
+  if(!a) return;
+  a.addEventListener('click',function(e){
+    e.preventDefault();
+    function go(){location.replace('/?_gate_exit='+Date.now());}
+    try{ fetch('/_gate/api/logout',{method:'POST',cache:'no-store',credentials:'same-origin'}).then(go,go); }
+    catch(err){ go(); }
+  });
+})();
+</script>
 </body></html>`;
+  return target ? injectExitButton(html, target) : html;
 }
 
 /* ------------------------------------------------------------------ *
