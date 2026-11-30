@@ -22,8 +22,6 @@ services:
       TOKEN: "${TOKEN:-changeme}"
       PORT: "8080"
       DATA_DIR: "/data"
-      # 是否在被代理页面右下角注入悬浮「退出」按钮
-      INJECT_EXIT_BUTTON: "true"
       # 退出代理时是否重置目标的登录态（过期其 Cookie + 清同源 JS 存储）。
       # 开启后，下次代理同一服务会像第一次一样要求登录。
       CLEAR_TARGET_COOKIES_ON_EXIT: "${CLEAR_TARGET_COOKIES_ON_EXIT:-true}"
@@ -53,11 +51,6 @@ services:
       # 前面套 CDN 时必须保持默认值（禁止共享缓存），否则 404 会被 CDN 缓存固化。
       # 不套 CDN 时可放宽为 "private, max-age=600" 让静态资源在浏览器本地缓存，加速重复访问。
       CACHE_CONTROL: "${CACHE_CONTROL:-private, no-store, max-age=0, must-revalidate}"
-      # 把「指向目标自身的绝对地址」改写成相对路径（默认开）。
-      # 目标按 Host 头拼绝对 URL 时，页面里会出现内网地址（172.17.0.1:7023）→ 浏览器连不上 → 图片全破。
-      REWRITE_SELF_ORIGIN: "${REWRITE_SELF_ORIGIN:-true}"
-      # 需要整页缓冲才能改写的体积上限（字节，默认 8MB），超过则原样透传
-      REWRITE_MAX_BYTES: "${REWRITE_MAX_BYTES:-8388608}"
 
     volumes:
       # SQLite 数据持久化（保存的地址列表）。删除 ./data 会清空已保存地址

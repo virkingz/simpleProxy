@@ -5,8 +5,6 @@ import https from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
-import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -18,7 +16,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const TOKEN = process.env.TOKEN || 'changeme';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const INJECT_EXIT = process.env.INJECT_EXIT_BUTTON !== 'false';
 // 未通过校验的访客：界面完全一致，仅输入地址后由浏览器直接跳转（不做代理）。
 // 跳转目标由访客自己填写，因此有「开放重定向」风险。默认**只允许内网/私有地址**，
 // 避免本网关被当作公网钓鱼跳板。设 NAVIGATE_ALLOW_PUBLIC=true 可放开为任意地址。
@@ -150,54 +147,28 @@ const BUILD_ID = (() => {
 // 例如 private, max-age=600（仍禁止 CDN 共享缓存，允许浏览器本地缓存）。
 const CACHE_CONTROL = process.env.CACHE_CONTROL || 'private, no-store, max-age=0, must-revalidate';
 
-/* ---- 「目标自身绝对地址」改写（默认开）----
- * 为什么需要它（真实案例）：OmniBox / 部分 Go 服务会**按收到的 Host 头拼绝对 URL**。
- * 网关转发时把 Host 换成了目标地址（172.17.0.1:7023），于是页面里出现
- *   <img src="http://172.17.0.1:7023/api/proxy/image-url=...">
- * 172.17.0.1 是 Docker 网桥地址，**浏览器所在的电脑根本连不通**（也不是给外部用的），
- * 结果就是「页面能开、图片全破」（DevTools 报 ERR_CONNECTION_TIMED_OUT）。
- *
- * 修法：在文本类响应里，把「指向目标自身 origin」的绝对地址改写成相对路径，
- * 让它回到网关这个源上，由网关继续代理。只改这一种形态，其余内容一字不动：
- *   http://172.17.0.1:7023/api/x  →  /api/x
- *   https://172.17.0.1:7023/a.png →  /a.png
- *   //172.17.0.1:7023/a.png       →  /a.png
- * 只匹配「Host 与目标完全一致」的地址，因此不会误伤指向其它主机/域名的外链
- * （外链保持原样，正常工作）。
- *
- * 注意：这是本项目「零改写」原则的**一处明确例外**，且只做这一件事 ——
- * 不改资源路径、不改 Cookie、不注入 origin。REWRITE_SELF_ORIGIN=false 可关闭。
- */
-const REWRITE_SELF_ORIGIN = process.env.REWRITE_SELF_ORIGIN !== 'false';
-// 需要缓冲后才能改写的响应体积上限（超过则原样透传，宁可不改也不拖垮内存）
-const REWRITE_MAX_BYTES = parseInt(process.env.REWRITE_MAX_BYTES || String(8 * 1024 * 1024), 10);
-
-// 缓存破坏：给被代理 HTML 里的站内资源 URL 追加会话级参数。
 /* ------------------------------------------------------------------ *
  * 透明代理模式（nginx 风格）—— 唯一工作模式
  *
- * 与「内容改写式代理」的根本区别：**基本不碰响应体**。
- * 不重写 origin、不改写资源地址、不去 base。只做三件事：
+ * **完全不碰响应体**：不重写 origin、不改写资源地址、不去 base、不注入任何内容。
+ * 只做三件事：
  *   · 把请求原样转给目标（换 Host）；
- *   · 把上游 Set-Cookie 原样回传（不改名/去 Domain/改 Path）；
+ *   · 把上游 Set-Cookie 原样回传（仅剥掉 Domain，见 fixPassthroughHeaders）；
  *   · 透传状态码与响应头。
  *
- * 唯一的例外：把「指向目标自身的绝对地址」改成相对路径（见 REWRITE_SELF_ORIGIN）。
- * 不做这一步，任何「按 Host 头拼绝对 URL」的目标都会把内网地址泄露给浏览器，
- * 表现为「页面能开、图片/接口全连不上」。
+ * 为什么坚持「零改写」：任何对响应体的改动都可能破坏前端逻辑。
+ * 真实教训：曾为修「目标按 Host 拼绝对地址导致图片破」而做地址改写，
+ * 结果把 JS 里 `postMessage(data, 'http://host:port')` 的 targetOrigin 改成了 `''`
+ * —— 消息发不出去，fnOS 这类「外壳 + iframe」应用的编辑器直接打不开。
+ * 结论：改写响应体的收益远小于风险，故彻底移除。
  *
- * 为什么这样更不容易白屏：改写 HTML/JS 是「侵入式」的，现代前端
- * （Vite 的动态 import、__vite__mapDeps、内联 worker、根绝对路径资源）
- * 一旦被改错一处就会整页崩。透明转发让目标服务始终认为自己在根路径，
- * 前端拿到的是**一字未改**的原始代码，因此不存在「漏改」。
+ * 若某个目标确实按 Host 拼绝对地址（图片指向内网 IP），正确解法是：
+ *   · 目标侧配置「对外基础地址 / PUBLIC_URL」；或
+ *   · 登录时直接填**浏览器可达的 LAN IP**（而不是 172.17.x 这类 Docker 网桥地址）。
  *
- * 登录地址里若带子路径（如 192.168.1.10:8080/lucky/），会作为 base 在
- * 出站请求时补上 —— 这属于透明代理自身能力，不需要任何内容改写。
- *
- * HTTPS 说明：网关对外是什么协议就是什么协议，转发时与目标之间按目标
- * 自身的 scheme 建立连接（网关 → 目标 走 http 或 https 均可，可跨协议），
- * 因此不存在「http 页面请求 https 资源」的混合内容问题；目标若用自签
- * 证书，已内置 secure:false 忽略校验。
+ * 退出入口（不依赖注入）：
+ *   · 任意页面在地址栏 URL 后加 ?_gate_exit=1 回车；
+ *   · 或访问 /_gate/exit。
  * ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ *
@@ -497,68 +468,18 @@ proxy.on('error', (err, req, res) => {
   }
 });
 
-// 压缩协商：几乎所有「页面能开、JS/CSS 全 404 (len=146)」都是这个原因 ——
-// 设备（飞牛 fnOS / 部分 Nginx）静态资源只提供 .js.gz / .css.br 预压缩文件，
-// 客户端不声明 gzip/br 就回 404。
+// Accept-Encoding 处理（**不再解码/改写响应体**，故只做一件事）：
+// 有些设备（飞牛 fnOS / 部分 Nginx）的静态资源**只提供 .js.gz / .css.br 预压缩文件**，
+// 客户端不声明 gzip/br 时 Nginx 找不到未压缩文件 → 404（表现为「页面能开、JS/CSS 全 404」）。
+// 因此：客户端声明了什么就**原样转发**（不削减）；
+//       若客户端完全没声明（极少见），兜底补上 `gzip, deflate, br`，避免上述 404。
 //
-// 同时必须保证「上游用什么编码，网关都能解开」：
-// 现代 Chrome 会发送 `gzip, deflate, br, zstd`，若原样透传，上游可能回 zstd，
-// 而我们要改写 JS/CSS 就必须先解码 —— 因此把 zstd 等 Node 不能解的编码剥掉。
-function sanitizeAcceptEncoding(clientAE, preferGzip) {
-  const parts = String(clientAE || '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean)
-    .map((s) => s.split(';')[0].trim());          // 去掉 q= 权重
-  const ok = ['gzip', 'deflate', 'br'];
-  const keep = [...new Set(parts.filter((p) => ok.includes(p)))];
-  if (keep.length) return keep.join(', ');
-  // 客户端只要 identity（或没声明）：若已知该目标依赖压缩协商，则兜底补 gzip
-  return preferGzip ? 'gzip, deflate, br' : '';
-}
-
-// 统一解码：任何上游返回的压缩体都要能解开（zstd 在 Node 22.15+ 可用）。
-// 返回 null 表示「未知编码，调用方必须原样透传」；
-// 空 / identity 返回恒等函数（明文，无需解码）。
-function makeDecoder(enc) {
-  const e = String(enc || '').toLowerCase().trim();
-  if (e === '' || e === 'identity') return (b) => b;
-  if (e === 'gzip' || e === 'x-gzip') return zlib.gunzipSync;
-  if (e === 'deflate') return zlib.inflateSync;
-  if (e === 'br') return zlib.brotliDecompressSync;
-  if (e === 'zstd' && typeof zlib.zstdDecompressSync === 'function') return zlib.zstdDecompressSync;
-  return null;
-}
-
-// 从客户端 Accept-Encoding 里挑一个「我们改写后能重新压回去」的编码。
-// 优先级 br > gzip > deflate（br 压缩率最好，现代浏览器都支持）。
-// 客户端只要 identity（或没声明）→ 返回 ''，即不压缩、明文回传。
-function pickEncoding(acceptEncoding) {
-  const parts = String(acceptEncoding || '')
-    .split(',').map((s) => s.trim().toLowerCase().split(';')[0]);
-  if (parts.includes('br')) return 'br';
-  if (parts.includes('gzip') || parts.includes('x-gzip')) return 'gzip';
-  if (parts.includes('deflate')) return 'deflate';
-  return '';
-}
-
-// 按编码压缩（改写后的响应体）。
-// 关键：brotli 默认质量 11 是「极限压缩」，对大文件极慢且**同步阻塞事件循环**。
-// 这里用质量 5（速度与压缩率的平衡点）—— 对 JS/CSS/HTML 而言压缩率已接近最优，
-// 而速度快一个数量级。gzip 默认级别（6）本就均衡，无需调整。
-// zstd 不在此处支持 —— 见 sanitizeAcceptEncoding：客户端声明 zstd 也会被剥掉。
-function compressBody(buf, enc) {
-  if (enc === 'br') {
-    return zlib.brotliCompressSync(buf, {
-      params: {
-        [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
-        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
-      },
-    });
-  }
-  if (enc === 'gzip') return zlib.gzipSync(buf);
-  if (enc === 'deflate') return zlib.deflateSync(buf);
-  return buf;
+// 注意：**不再剥离 zstd**。早期版本为了「解开响应体再改写」而剥掉 Node 不能解的编码
+// （zstd），但既然现在完全不解压、直接 pipe，就应让浏览器保留它声明的全部编码
+// （zstd 压缩率优于 br），网关原样透传即可 —— 剥离只会白白增大下行体积。
+function sanitizeAcceptEncoding(clientAE) {
+  const raw = String(clientAE || '').trim();
+  return raw || 'gzip, deflate, br';
 }
 
 function prepareProxyReq(proxyReq, req, target) {
@@ -575,9 +496,9 @@ function prepareProxyReq(proxyReq, req, target) {
     if (kept.length) proxyReq.setHeader('Cookie', kept.join('; '));
   }
 
-  // 页面与资源一律只声明网关能解码的编码（gzip/deflate/br），
-  // 既满足「预压缩静态资源」的需求，又保证我们始终能解开并改写。
-  const ae = sanitizeAcceptEncoding(req.headers['accept-encoding'], target && target.preferGzip);
+  // Accept-Encoding：客户端声明了什么就原样转发（网关不解压响应体，无需削减编码）；
+  // 仅在客户端完全没声明时兜底补 gzip，以兼容「只提供预压缩静态资源」的设备。
+  const ae = sanitizeAcceptEncoding(req.headers['accept-encoding']);
   if (ae) proxyReq.setHeader('accept-encoding', ae);
   else proxyReq.removeHeader('accept-encoding');
 
@@ -619,7 +540,7 @@ function doProxy(req, res, target) {
   // 记下「浏览器看到的路径」：Cookie 的默认 Path 要按它推导，
   // 而不是按补了 base 前缀后发往上游的路径（否则过期指令的 Path 会不匹配）。
   req.__gate_visible_path = req.url;
-  // 透明代理：不改写响应、不注入内容（仅追加退出按钮）。
+  // 纯透明代理：零响应体改写、零注入。
   // 但用户显式填写的路径前缀（base）必须保留：否则 /lucky 这类部署会被丢掉，
   // 请求落到上游根路径，表现为「打开的是另一个页面 / 目标服务器默认页」。
   req.__gate_transparent = true;
@@ -685,43 +606,21 @@ function handleUpgrade(req, socket, head) {
   });
 }
 
-/* ---- 透明代理：原样回传 ----
- * 状态码、全部响应头、Set-Cookie、Location、Content-Encoding、分块传输……
- * 一律原封不动交给浏览器。只有两类情况需要读一遍响应体：
- *   1) 追加「退出」悬浮按钮（仅 HTML/纯文本，INJECT_EXIT_BUTTON=false 可关）；
- *   2) 把「指向目标自身的绝对地址」改成相对路径（REWRITE_SELF_ORIGIN=false 可关）
- *      —— 否则目标会把内网地址写进页面，浏览器直连不到 → 图片/接口全废。
- * 其余响应（图片、字体、视频、二进制等）仍然零缓冲、直接 pipe。*/
+/* ---- 透明代理：原样回传（零改写）----
+ * 状态码、全部响应头、Set-Cookie、Content-Encoding、分块传输……
+ * 一律原封不动交给浏览器，**从不读取响应体**（零缓冲、直接 pipe）。
+ *
+ * 历史上这里会为「注入退出按钮」「改写自身绝对地址」而缓冲文本类响应，
+ * 结果两次踩坑：① chunked 流被缓冲 → 面板 RPC 超时；② 改写把 postMessage
+ * 的 targetOrigin 清空 → 嵌入式应用打不开。现已全部移除，回归纯透传。
+ * 退出改用服务端能力 /_gate/exit（不依赖响应体改写）。
+ * 仅有的头部调整是「防共享缓存」与「Set-Cookie 去 Domain / Location 去绝对地址」，
+ * 都不触碰响应体（见 fixPassthroughHeaders 注释）。*/
 proxy.on('proxyRes', (proxyRes, req, res) => {
   if (!req.__gate_transparent) return;
-  const ctype = String(proxyRes.headers['content-type'] || '');
-  const status = proxyRes.statusCode || 200;
-  const noBody = status === 204 || status === 304 || (status >= 100 && status < 200);
-  const canReadBody = !noBody && req.method !== 'HEAD';
-
   if (PROXY_LOG) {
-    console.log(`[transparent] ${req.method} ${req.originalUrl} => ${status} (${ctype || '-'})`);
-  }
-
-  // ---- 缓冲策略（重要：区分「文档」与「流」）----
-  // 我们把响应体解开是为了注入退出按钮 / 改写地址，但这要求「收全」。
-  // 判断能否安全收全：
-  //   · 有 content-length        → 大小已知，收全很快，可缓冲改写；
-  //   · HTML / xhtml 文档        → 页面体量有限、且退出按钮只能注入完整文档，可缓冲；
-  //   · 其余（chunked 且非 HTML）→ **视为流**：长轮询 / JSON-RPC 推送 / 日志跟随 /
-  //     终端输出都属此类，上游采用 chunked 就是有意边算边推。
-  //     若强行缓冲到结束，客户端会一直收不到数据 →「接口转圈 / 控制台刷 timeout」
-  //     （真实案例：fnOS 面板文本编辑器打不开、控制台全是 Request timeout）。
-  //     这类一律原样流式透传：**宁可放弃改写，也不能破坏实时性**。
-  //     （代价：这类响应不含退出按钮 —— 但有 ?_gate_exit 逃生舱兜底，见 README。）
-  const hasContentLength = proxyRes.headers['content-length'] !== undefined;
-  const isDoc = /html|xhtml/i.test(ctype);
-  const bufferable = hasContentLength || isDoc;
-
-  const willInject = INJECT_EXIT && injectableForButton(ctype);
-  const willRewrite = REWRITE_SELF_ORIGIN && rewritableText(ctype);
-  if (canReadBody && bufferable && (willInject || willRewrite)) {
-    return handleTextResponse(proxyRes, req, res, req.__gate_target, { inject: willInject });
+    const ctype = String(proxyRes.headers['content-type'] || '');
+    console.log(`[transparent] ${req.method} ${req.originalUrl} => ${proxyRes.statusCode || 200} (${ctype || '-'})`);
   }
   // 防共享缓存：代理响应若被 CDN 按 URL 缓存，会导致切换目标串味 / 旧响应固化。
   // 只覆盖缓存头，其它头保持原样；另修正 Set-Cookie 的 Domain 与绝对 Location。
@@ -739,16 +638,6 @@ proxy.on('proxyRes', (proxyRes, req, res) => {
   res.writeHead(proxyRes.statusCode || 200, headers);
   proxyRes.pipe(res);
 });
-
-// 有些站点把 CSP 写在 <meta http-equiv="Content-Security-Policy"> 里，
-// 只删响应头不够；若其中未放行 inline script，注入的按钮会被浏览器拦掉。
-// 这里移除该 meta 的「脚本相关限制」，其余指令（如 img-src）原样保留。
-function stripMetaCsp(html) {
-  return String(html).replace(
-    /<meta[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi,
-    ''
-  );
-}
 
 /* ---- 透明代理下的「最小必要头部修正」 ----
  * 这两处不改响应体，但**必须**修正，否则会出现「登录已过期」或资源绕过网关：
@@ -844,228 +733,6 @@ function fixPassthroughHeaders(headers, target) {
       : rewriteTargetAbsoluteLocation(loc, target);
   }
   return headers;
-}
-
-// 把一个「非 HTML」的文本响应包成最小合法 HTML，以便挂载退出按钮。
-// 仅用于 text/plain、无 content-type 等纯文本场景；HTML 原样传入。
-//
-// 重要：这里必须**忠实还原浏览器原生渲染纯文本的样子**，否则用户会发现
-// 「内容格式和直连不一样」。浏览器对 text/plain 的默认样式是：
-//   · 等宽字体（monospace），约 13px；
-//   · 默认 8px 页边距，白底、黑字；
-//   · 换行/空格原样保留。
-// 因此这里用 <pre> + 等价的内联样式，并显式声明页边距与字体，
-// 做到「除了右下角多一个退出按钮，其余与直连完全一致」。
-function wrapPlainTextAsHtml(text) {
-  const esc = String(text)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  return '<!doctype html><html lang="zh"><head><meta charset="utf-8">' +
-    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>代理响应</title>' +
-    // 复刻浏览器对纯文本的默认样式：仅 body 有 8px 边距、等宽 13px、白底黑字
-    '<style>html{margin:0;padding:0}body{margin:8px;padding:0;background:#fff;color:#000}' +
-    'pre{margin:0;font-family:monospace;font-size:13px;line-height:1.35;' +
-    'white-space:pre-wrap;word-break:break-word}</style></head>' +
-    '<body><pre>' + esc + '</pre>' +
-    '</body></html>';
-}
-
-// 按 content-type 里声明的字符集解码文本（缺省 utf-8）。
-// 纯文本页面可能是 gbk 等编码，直接用 utf8 会乱码。
-function decodeText(buf, contentType) {
-  const m = /charset\s*=\s*["']?([\w-]+)/i.exec(String(contentType || ''));
-  const cs = (m ? m[1] : 'utf-8').toLowerCase();
-  if (cs === 'utf-8' || cs === 'utf8') return buf.toString('utf8');
-  try { return new TextDecoder(cs).decode(buf); } catch { return buf.toString('utf8'); }
-}
-
-// 哪些响应要「追加退出按钮」：HTML 与纯文本。
-// 注意：不仅要覆盖 text/html，也要覆盖上游返回的「纯文本错误页」
-// （例如 Lucky 的默认页 "Are you ok?"、Nginx 的 404 文本），
-// 否则一旦目标报错，用户既看不到内容、也没有退出按钮，彻底卡住。
-function injectableForButton(ctype) {
-  const c = String(ctype || '');
-  if (!c) return true;                     // 无类型：多为文本，写回前还会做二进制嗅探
-  if (/html|xhtml/i.test(c)) return true;  // text/html、application/xhtml+xml 都由浏览器按文档渲染
-  if (/^text\//i.test(c) && !/text\/css|text\/javascript|text\/event-stream/i.test(c)) return true;
-  return false;
-}
-
-// 哪些响应可以安全地做「绝对地址 → 相对路径」改写（仅文本类，排除 SSE 流）。
-function rewritableText(ctype) {
-  const c = String(ctype || '').toLowerCase();
-  if (!c) return true;                     // 无类型：写回前做二进制嗅探兜底
-  if (/event-stream/.test(c)) return false;
-  return /^text\//.test(c) || /json|javascript|ecmascript|xml/.test(c);
-}
-
-// 粗略判断二进制：前 8KB 出现 NUL 即视为二进制，绝不按文本改写（防止损坏图片等）
-function looksBinary(buf) {
-  return buf.subarray(0, 8192).includes(0);
-}
-
-/* ---- 把「指向目标自身的绝对地址」改写成相对路径 ----
- * 起因：目标按收到的 Host 头拼绝对 URL，网关换 Host 后页面里就出现了内网地址
- * （如 http://172.17.0.1:7023/api/proxy/...），浏览器直连不到 → 图片全破。
- * 只替换 host:port 与目标完全一致的那些地址；指向其它主机的绝对地址原样保留。
- *
- * 覆盖的写法：
- *   http://h:p/x  https://h:p/x  //h:p/x  ws://h:p/ws  wss://h:p/ws
- *   http:\/\/h:p/x（JS/JSON 里斜杠被转义的写法）
- *
- * 两处必须小心：
- *   · 前面不能紧邻字母/数字/冒号（pre 的 lookbehind）—— 否则会把
- *     ws://h:p/ws 中间的 //h:p 单独吃掉，变成非法的 ws:/ws；
- *   · 后面必须是路径/查询/引号/空白等边界 —— 否则 172.17.0.1 会误伤 172.17.0.10。
- * WebSocket 改写成相对路径是安全的：new WebSocket('/ws') 会按页面地址推导 ws/wss。
- * 返回 { text, hits } 便于日志统计。
- */
-function rewriteSelfOrigin(text, target) {
-  if (!target || !target.host) return { text, hits: 0 };
-  // 廉价预筛：绝大多数 JS/CSS/JSON 里根本不含目标 host。
-  // indexOf 是原生实现，比跑两遍正则快得多 —— 大文件上省下可观的 CPU。
-  if (String(text).indexOf(target.host) === -1) return { text, hits: 0 };
-  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const hostRe = escRe(String(target.host));
-  const hosts = [];
-  if (target.port) hosts.push(`${hostRe}:${target.port}`);
-  // 默认端口（80/443）时目标可能省略端口
-  if (!target.port || Number(target.port) === 80 || Number(target.port) === 443) hosts.push(hostRe);
-  if (!hosts.length) return { text, hits: 0 };
-
-  const pre = '(?<![\\w:])';                                     // 前面不是字母/数字/冒号
-  const tail = '(?=[/\\\\?#"\'\\s<>()\\[\\]{};,`]|$)';            // 后面是路径或边界
-  const scheme = '(?:(?:https?|wss?):)?';
-  const norm = new RegExp(hosts.map((h) => `${pre}${scheme}//${h}${tail}`).join('|'), 'gi');
-  // 转义写法：http:\/\/h:p
-  const escaped = new RegExp(
-    hosts.map((h) => `${pre}${scheme}\\\\/\\\\/${h}${tail}`).join('|'), 'gi'
-  );
-
-  let hits = 0;
-  const out = String(text)
-    .replace(norm, () => { hits++; return ''; })
-    .replace(escaped, () => { hits++; return ''; });
-  return { text: out, hits };
-}
-
-/* ---- 需要读完整响应体的两条路径：注入退出按钮 / 改写自身绝对地址 ----
- * 其余响应（图片、字体、视频、SSE、二进制）仍然零缓冲直接 pipe。*/
-function handleTextResponse(proxyRes, req, res, target, opts) {
-  const inject = !!(opts && opts.inject);
-  const headers = fixPassthroughHeaders({ ...proxyRes.headers }, target);
-  // 记录目标下发的 Cookie（供退出时精确过期，含 HttpOnly）
-  ledgerAdd(req.__gate_session, headers['set-cookie'], req.__gate_visible_path || req.url);
-  const enc = String(headers['content-encoding'] || '').toLowerCase();
-  const ctype0 = String(headers['content-type'] || '');
-  // 浏览器按「文档」渲染的类型：text/html、application/xhtml+xml。
-  // 这类响应不能当纯文本再包一层 HTML，否则会双重文档导致显示错乱。
-  const isHtmlDoc = /html|xhtml/i.test(ctype0);
-  // 改成「收全 → 改写 → 一次性写回」后必须用 Content-Length：
-  // 若同时保留上游的 transfer-encoding: chunked，会出现协议错误。
-  delete headers['transfer-encoding'];
-  if (inject) {
-    // 退出按钮是内联脚本；目标若下发 CSP 且未允许 inline script，浏览器会拦掉它
-    delete headers['content-security-policy'];
-    delete headers['content-security-policy-report-only'];
-    if (headers['x-frame-options']) delete headers['x-frame-options'];
-  }
-  // 与直通响应保持一致：禁止共享缓存（否则 CDN 会把改写后的页面按 URL 缓存、
-  // 切换目标时串味）
-  delete headers['cache-control'];
-  delete headers['expires'];
-  delete headers['pragma'];
-  delete headers['age'];
-  headers['cache-control'] = CACHE_CONTROL;
-  const vary = String(headers['vary'] || '').split(',').map((s) => s.trim()).filter(Boolean);
-  if (!vary.some((v) => v.toLowerCase() === 'cookie')) vary.push('Cookie');
-  headers['vary'] = vary.join(', ');
-
-  const status = proxyRes.statusCode || 200;
-  const chunks = [];
-  let total = 0;
-  let passthrough = false;      // 超过体积上限 → 放弃改写，原样透传
-
-  proxyRes.on('data', (c) => {
-    if (passthrough) return;
-    total += c.length;
-    // HTML 保持原有行为（整页缓冲，页面通常不大）；其它文本类超过上限即放弃改写
-    if (total > REWRITE_MAX_BYTES && !isHtmlDoc) {
-      passthrough = true;
-      chunks.push(c);                       // 触发阈值的这一块也必须写回，否则少字节
-      const head = Buffer.concat(chunks);
-      chunks.length = 0;
-      if (!res.headersSent) res.writeHead(status, headers);
-      res.write(head);
-      proxyRes.pipe(res);
-      return;
-    }
-    chunks.push(c);
-  });
-
-  proxyRes.on('end', () => {
-    if (passthrough) return;
-    const buf = Buffer.concat(chunks);
-    // 原样写回（不解压、不改写）
-    const writeRaw = () => {
-      headers['content-length'] = buf.length;
-      if (!res.headersSent) res.writeHead(status, headers);
-      res.end(buf);
-    };
-    const decode = makeDecoder(enc);
-    let raw = null;
-    if (decode) { try { raw = decode(buf); } catch { raw = null; } }
-    // 解不开（未知编码）→ 原样透传，宁可不改也不破坏内容
-    if (raw === null) return writeRaw();
-    // 声明成文本但实际是二进制（或上游没给 content-type）→ 原样透传
-    if (looksBinary(raw)) return writeRaw();
-
-    // 按 content-type 声明的字符集解码（纯文本可能是 gbk，用 utf8 会乱码）
-    const text0 = decodeText(raw, ctype0);
-    let text = text0;
-    let touched = false;                    // 是否真的改动了内容
-
-    if (REWRITE_SELF_ORIGIN) {
-      const r = rewriteSelfOrigin(text, target);
-      if (r.hits) { text = r.text; touched = true; }
-      if (PROXY_LOG && r.hits) {
-        console.log(`[rewrite] ${req.method} ${req.originalUrl}: 目标自身绝对地址 ${r.hits} 处 → 相对路径`);
-      }
-    }
-
-    if (inject) {
-      text = stripMetaCsp(text);
-      // 非 HTML（如目标错误页的纯文本 "Are you ok?"）→ 包成 HTML，
-      // 否则没有 </body> 可挂，用户既看不到内容也没有退出按钮。
-      if (!isHtmlDoc && !/<\/body>/i.test(text)) {
-        text = wrapPlainTextAsHtml(text);
-        headers['content-type'] = 'text/html; charset=utf-8';
-      }
-      text = injectExitButton(text, target, { mode: 'transparent' });
-      touched = true;                       // 注入了按钮，必然变了
-    }
-
-    // ---- 关键优化：内容没变就别折腾 ----
-    // 绝大多数 JS/CSS/JSON 里并没有「目标自身绝对地址」，也就不需要改写。
-    // 这种情况**直接回原始压缩字节**（一个字节都不重压），既省 CPU、又保留
-    // 上游的压缩质量，还避免"解开又压回"的往返开销。
-    if (!touched) return writeRaw();
-
-    const out = Buffer.from(text, 'utf8');
-    delete headers['content-encoding'];
-    delete headers['content-length'];
-    // ---- 重新压缩（关键性能修复）----
-    // 我们把响应体解开是为了改写；但**改写后必须再压回去**，否则浏览器收到的是
-    // 明文 JS/CSS/JSON —— 实测大 JS 从 0.4KB 变成 300KB、大 JSON 放大 5.6 倍。
-    // 按客户端声明的编码重压，优先 br（压缩率最好），其次 gzip。
-    const ce = pickEncoding(req.headers['accept-encoding']);
-    const payload = ce ? compressBody(out, ce) : out;
-    if (ce) headers['content-encoding'] = ce;
-    headers['content-length'] = payload.length;
-    if (!res.headersSent) res.writeHead(status, headers);
-    res.end(payload);
-  });
-  proxyRes.on('error', () => { try { res.end(); } catch {} });
 }
 
 /* ------------------------------------------------------------------ *
@@ -1366,12 +1033,11 @@ function doExitRedirect(req, res) {
 /* --- 根路径：有目标则代理，否则给登录页 --- */
 const indexPath = path.join(__dirname, 'public', 'index.html');
 app.use((req, res, next) => {
-  // ---- 逃生舱：?_gate_exit=任意值（或 /_gate/exit）就退出 ----
-  // 为什么必须有它：退出按钮是**注入到页面里的脚本**，只有 HTML/纯文本才有。
-  // 一旦代理返回的是浏览器原生渲染、无法注入脚本的响应（JSON、图片、PDF、XML、
-  // 视频…），页面上就没有任何「退出」入口，用户只能手动清 Cookie 才能回去。
-  // 因此把退出做成**服务端能力**：只要在地址栏 URL 后面加 ?_gate_exit=1 回车，
-  // 无论当前是什么内容类型，都能立刻清掉目标与目标 Cookie、回到登录页。
+  // ---- 退出入口：?_gate_exit=任意值（或 /_gate/exit）----
+  // 这是**唯一**的用户退出方式，做成服务端能力的好处是：
+  //   无论当前页面是什么内容类型（HTML/JSON/图片/PDF/视频…）都能退出，
+  //   不依赖在被代理内容里注入任何脚本（那是风险源，已移除）。
+  // 用法：在地址栏当前 URL 后加 ?_gate_exit=1 回车，或访问 /_gate/exit。
   // 注意：这段判定必须在「/_gate/ 前缀放行」之前，否则 /_gate/exit 会被提前放行而 404。
   if (isExitRequest(req)) return doExitRedirect(req, res);
 
@@ -1408,204 +1074,12 @@ app.use((err, req, res, next) => {
   res.status(code).type('text/plain; charset=utf-8').send(code === 400 ? 'Bad request.' : 'Server error.');
 });
 
-/* ------------------------------------------------------------------ *
- * 页面
- * ------------------------------------------------------------------ */
-function injectExitButton(html, target, opts = {}) {
-  if (html.includes('__gate_exit__')) return html;
-  const label = target.host + (target.port ? ':' + target.port : '') + (target.base || '');
-  // 悬浮按钮展开文案：只显示当前地址，不出现任何「代理」字样
-  const modeTag = '当前';
-  // 说明：不少 SPA（Vite/React/Vue）挂载时会整体替换 <body> 内容，
-  // 直接把按钮写进 body 会被「洗掉」。因此这里只注入一段自愈脚本：
-  //   · 节点挂到 <html>(documentElement) 上，body 被重建也不受影响；
-  //   · 用 MutationObserver 监听，一旦被移除就重新挂上；
-  //   · 不依赖任何外部资源，纯内联，零改写原有内容。
-  const j = (s) => JSON.stringify(String(s));   // 安全嵌入字符串
-  // 样式：默认左上角、收成小圆点（悬停/确认态才展开文字）、可拖动。
-  // 用运行时创建的 <style>（只追加、不改写原有内容），这样能用 :hover 伪类，
-  // 比内联样式更干净；且 SPA 重建 body 也不影响该 style。
-  const CSS =
-    '#__gate_exit__{position:fixed;top:10px;left:10px;z-index:2147483647;' +
-    'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;' +
-    'touch-action:none;user-select:none;-webkit-user-select:none;}' +
-    // 折叠态：28×28 正圆、gap 必须为 0 —— 否则文字 span 宽度虽为 0，
-    // flex 的 gap 仍占位（8px 点 + 7px 间隙），导致圆点被挤出中心。
-    '#__gate_exit_btn__{display:flex;align-items:center;gap:0;box-sizing:border-box;' +
-    'width:28px;height:28px;padding:0;justify-content:center;border:0;border-radius:50%;' +
-    'background:#111827;color:#fff;font-size:12px;line-height:1;cursor:pointer;' +
-    'box-shadow:0 4px 14px rgba(0,0,0,.28);opacity:.92;overflow:hidden;' +
-    'transition:width .18s ease,padding .18s ease,gap .18s ease,background .15s ease;}' +
-    // 展开态（悬停 / 待确认）：恢复间隙、左对齐
-    '#__gate_exit__:hover #__gate_exit_btn__{width:auto;gap:7px;padding:0 12px 0 10px;' +
-    'border-radius:999px;justify-content:flex-start;}' +
-    '#__gate_exit__.__g_armed #__gate_exit_btn__{width:auto;gap:7px;padding:0 12px 0 10px;' +
-    'border-radius:999px;justify-content:flex-start;background:#b42318;}' +
-    '#__gate_exit__ .__g_dot{width:8px;height:8px;border-radius:50%;background:#22c55e;' +
-    'flex:0 0 auto;display:inline-block;}' +
-    '#__gate_exit__.__g_armed .__g_dot{background:#fff;}' +
-    '#__gate_exit__ .__g_txt{max-width:0;opacity:0;overflow:hidden;white-space:nowrap;' +
-    'transition:max-width .2s ease,opacity .2s ease;}' +
-    '#__gate_exit__:hover .__g_txt,#__gate_exit__.__g_armed .__g_txt{max-width:340px;opacity:1;}';
-  const script =
-    '<script data-gate-exit="1">(function(){' +
-    'if(window.__gate_exit_installed__)return;window.__gate_exit_installed__=true;' +
-    // 只在**顶层窗口**注入。被代理的应用常把每个窗口/面板做成 iframe
-    // （如 fnOS 桌面：每个应用窗口都是一个 iframe），如果每个文档都注入，
-    // 页面上会冒出多个按钮（用户看到「多个小绿点」）。
-    // 顶层与子 iframe 同源（都经网关），因此无需跨域判断，直接比窗口引用即可。
-    // 另外：顶层被注入后，子 iframe 里即便执行到这里也会因 top!==self 而跳过。
-    'try{if(window.top!==window.self)return;}catch(e){return;}' +
-    'var LABEL=' + j(modeTag + ' ' + label) + ';' +
-    'var ACT="退出",ARM="再点一次确认退出";' +
-    'var POS=null;' +              // 会话内位置（拖动后记住，刷新即回默认；不做持久化）
-    'function ensureCss(){' +
-    'if(document.getElementById("__gate_exit_style__"))return;' +
-    'var s=document.createElement("style");s.id="__gate_exit_style__";' +
-    's.textContent=' + j(CSS) + ';' +
-    '(document.head||document.documentElement).appendChild(s);}' +
-    'function build(){' +
-    'var d=document.createElement("div");d.id="__gate_exit__";' +
-    'if(POS){d.style.left=POS[0]+"px";d.style.top=POS[1]+"px";}' +
-    'd.innerHTML=' + j('<button id="__gate_exit_btn__"><span class="__g_dot"></span><span class="__g_txt"></span></button>') + ';' +
-    'var b=d.querySelector("button"),t=d.querySelector(".__g_txt");' +
-    't.textContent=LABEL+" | "+ACT;' +
-    // 阻止被代理页面（SPA/React）抢走事件。必须用**冒泡阶段**（第 3 参数 false）：
-    // 事件先到按钮自身的处理器，再冒泡到容器被拦下、不外泄给宿主页面。
-    // 若用捕获阶段（true）会在按钮处理器**之前**就 stopPropagation，反而吃掉自己的点击。
-    '["mousedown","mouseup","click","pointerdown","pointerup","touchstart","touchend"].forEach(function(ev){' +
-    'd.addEventListener(ev,function(e){e.stopPropagation();},false);});' +
-    // 清「目标」留在这个源下的所有痕迹：
-    //  · Service Worker：PWA（如 IT-Tools）会注册 SW 并缓存整站；必须**先注销**，
-    //    否则退出后跳转 / 会被 SW 用缓存的旧页面顶回来，看着像「没退出」。
-    //  · Cache Storage：清掉 SW 的预缓存，使其无法再命中缓存 → 自动回源到网关。
-    //  · localStorage/sessionStorage/IndexedDB：覆盖把 token 存前端的服务。
-    // 返回 Promise：调用方等它完成后再跳转（关键：不能边清边跳）。
-    'function wipe(){' +
-    'var jobs=[];' +
-    'try{if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){' +
-    'jobs.push(navigator.serviceWorker.getRegistrations().then(function(rs){' +
-    'return Promise.all((rs||[]).map(function(r){return r.unregister().catch(function(){});}));' +
-    '}).catch(function(){}));}}catch(e){}' +
-    'try{if(window.caches&&caches.keys){' +
-    'jobs.push(caches.keys().then(function(ks){' +
-    'return Promise.all((ks||[]).map(function(k){return caches.delete(k).catch(function(){});}));' +
-    '}).catch(function(){}));}}catch(e){}' +
-    'try{localStorage.clear();}catch(e){}' +
-    'try{sessionStorage.clear();}catch(e){}' +
-    'try{if(indexedDB&&indexedDB.databases){' +
-    'jobs.push(indexedDB.databases().then(function(dbs){' +
-    '(dbs||[]).forEach(function(db){try{indexedDB.deleteDatabase(db.name);}catch(e){}});' +
-    '}).catch(function(){}));}}catch(e){}' +
-    'return Promise.all(jobs);' +
-    '}' +
-    'function leave(){' +
-    // replace 而非 href：不留历史记录，避免「后退」又被 SW 缓存顶回代理页
-    'location.replace("/?_gate_exit=" + Date.now());' +
-    '}' +
-    'function doExit(){' +
-    // 关键顺序：先让服务端过期目标 Cookie，再清 SW/缓存/存储，**最后**才跳转；
-    // 且全程带超时兜底，任何一步卡住都不会让用户点不动。
-    'var done=false;function once(){if(done)return;done=true;leave();}' +
-    'setTimeout(once,2500);' +
-    'var p;' +
-    'try{p=fetch("/_gate/api/logout",{method:"POST",cache:"no-store",credentials:"same-origin"});}' +
-    'catch(e){p=Promise.resolve();}' +
-    'Promise.resolve(p).catch(function(){}).then(function(){' +
-    'try{return wipe();}catch(e){return null;}' +
-    '}).then(once,once);' +
-    '}' +
-    'var armTimer=null,armed=false;' +
-    // 取消「待确认」态：必须同时复位 DOM 与武装变量 armed，
-    // 否则超时/拖动取消后 armed 仍为 true，下一次点击会**直接退出**（漏点一次确认）。
-    'function disarm(){armed=false;d.setAttribute("data-armed","0");' +
-    'd.className="";t.textContent=LABEL+" | "+ACT;}' +
-    // ---- 拖动：Pointer Events + setPointerCapture，鼠标/触摸通用 ----
-    // 阈值 4px：小于阈值算点击（避免手抖误判为拖动）；拖动后吞掉随后的 click，
-    // 并取消「待确认」态 —— 否则「拖完再点」会误退出。
-    //
-    // ⚠️ 关键坑：一旦调用 setPointerCapture，浏览器会把后续的 **click 事件
-    // 也重定向到「被捕获的元素」**。我们必须捕获在容器 d 上（拖动时指针移出
-    // 元素也要能收到 move），因此 click 的 target 会变成 d，而**不是 <button> b**。
-    // 若把点击处理绑在 b 上（早期实现），就会「点不动」。
-    // 解法：点击判定放在 **pointerup**（捕获元素 d 一定能收到），click 仅作
-    // 键盘/无障碍兜底。用 __fromPointer 标记避免一次操作触发两次。
-    'var drag=false,mv=false,sx=0,sy=0,ox=0,oy=0,suppress=false,TH=4,fromPtr=false;' +
-    'function tap(){' +
-    'if(armed){doExit();return;}' +
-    'armed=true;d.setAttribute("data-armed","1");d.className="__g_armed";t.textContent=ARM;' +
-    'if(armTimer)clearTimeout(armTimer);' +
-    'armTimer=setTimeout(disarm,4000);' +
-    '}' +
-    'd.addEventListener("pointerdown",function(e){' +
-    'if(e.button&&e.button!==0)return;' +
-    'drag=true;mv=false;fromPtr=false;' +   // 每次按下都复位，防止某次 click 未触发导致后续被误吞
-    'sx=e.clientX;sy=e.clientY;' +
-    'var r=d.getBoundingClientRect();ox=r.left;oy=r.top;' +
-    'try{d.setPointerCapture(e.pointerId);}catch(_){}});' +
-    'd.addEventListener("pointermove",function(e){' +
-    'if(!drag)return;' +
-    'var dx=e.clientX-sx,dy=e.clientY-sy;' +
-    'if(!mv&&Math.abs(dx)<=TH&&Math.abs(dy)<=TH)return;' +
-    'mv=true;' +
-    'var vw=document.documentElement.clientWidth||window.innerWidth||1024;' +
-    'var vh=document.documentElement.clientHeight||window.innerHeight||768;' +
-    'var nw=d.offsetWidth||28,nh=d.offsetHeight||28;' +
-    'var nx=Math.max(0,Math.min(ox+dx,vw-nw));' +
-    'var ny=Math.max(0,Math.min(oy+dy,vh-nh));' +
-    'd.style.left=nx+"px";d.style.top=ny+"px";' +
-    'd.style.right="auto";d.style.bottom="auto";' +
-    'POS=[nx,ny];});' +
-    'd.addEventListener("pointerup",function(e){' +
-    'if(!drag)return;drag=false;' +
-    'try{d.releasePointerCapture(e.pointerId);}catch(_){}' +
-    'fromPtr=true;' +                      // 标记：本次操作由指针完成，忽略随后的 click
-    'var self=(e.target===b||b.contains(e.target));' +  // 点在按钮（或没被重定向到 d）上
-    'if(mv){suppress=true;disarm();return;}' +           // 拖动：不算点击
-    'if(self||e.target===d||d.contains(e.target)){tap();}' +  // 纯点击（含被捕获重定向到 d 的情况）
-    '});' +
-    'd.addEventListener("pointercancel",function(){drag=false;});' +
-    // 两步确认：不使用浏览器 confirm()（可能被「阻止此页面创建更多对话框」
-    // 静默拦掉导致点击毫无反应）。改为自身二次确认，纯 DOM，不依赖弹窗。
-    // 这里的 click 只用于「键盘 Enter/Space」等非指针激活；指针点击已在 pointerup 处理。
-    'b.addEventListener("click",function(e){' +
-    'e.preventDefault();e.stopPropagation();' +
-    'if(fromPtr){fromPtr=false;return;}' +   // 指针已处理，避免重复触发
-    'if(suppress){suppress=false;return;}' +
-    'tap();' +
-    '});' +
-    'd.addEventListener("click",function(e){' +   // 捕获异常时的兜底：click 落在容器上
-    'e.preventDefault();e.stopPropagation();' +
-    'if(fromPtr){fromPtr=false;return;}' +
-    'if(suppress){suppress=false;return;}' +
-    'tap();' +
-    '});' +
-    'return d;}' +
-    'function mount(){' +
-    'if(!document.body){return setTimeout(mount,30);}' +
-    'ensureCss();' +
-    'if(document.getElementById("__gate_exit__"))return;' +
-    'var host=document.documentElement||document.body;' +
-    'host.appendChild(build());}' +
-    'function watch(){' +
-    'var obs=new MutationObserver(function(){if(!document.getElementById("__gate_exit__"))mount();});' +
-    'obs.observe(document.documentElement,{childList:true,subtree:true});' +
-    'var n=0,timer=setInterval(function(){if(!document.getElementById("__gate_exit__"))mount();if(++n>60)clearInterval(timer);},500);}' +
-    'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",function(){mount();watch();});' +
-    'else{mount();watch();}' +
-    '})();<' + '/script>';
-  if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, script + '</body>');
-  if (/<\/html>/i.test(html)) return html.replace(/<\/html>/i, script + '</html>');
-  return html + script;
-}
-
 /* ---- 代理失败页（502）----
- * 这个页面由网关自己生成（目标连不上时），**不走代理**，所以不会自动带上悬浮退出按钮。
- * 而此刻会话里还记着那个不可达的目标 —— 若「返回登录页」只是跳到 "/"，
+ * 这个页面由网关自己生成（目标连不上时），**不走代理**。
+ * 此刻会话里还记着那个不可达的目标 —— 若「返回登录页」只是跳到 "/"，
  * 会立刻再代理到同一个坏目标、又回到本页，形成死循环（用户表现为「怎么点都退不出去」）。
- * 因此这里做两件事：
- *   1) 注入与正常页面完全一致的悬浮退出按钮（点它 → 清目标 → 回登录页）；
- *   2) 文字链接也改成「先 POST /api/logout 清掉目标，再跳转」，作为按钮失效时的兜底。
+ * 因此链接改成「先 POST /api/logout 清掉目标，再跳转」，保证点了就能出去。
+ * 注：此页仍保留内联脚本，但它是**网关自己生成的页面**，不属于被代理内容。
  */
 // 把 Node 的网络错误码翻译成人话 —— 502 页面直接给出「下一步该查什么」
 function proxyErrHint(msg) {
@@ -1625,7 +1099,7 @@ function errorPage(msg, target) {
     ? esc(`${target.host}${target.port ? ':' + target.port : ''}${target.base || ''}`)
     : '';
   const hint = proxyErrHint(msg);
-  const html = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+  return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>代理失败</title></head>
 <body style="margin:0;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;padding:48px;background:#f8fafc;color:#0f172a">
@@ -1633,23 +1107,10 @@ function errorPage(msg, target) {
 ${label ? `<p style="color:#64748b;margin:0 0 10px;font-size:13px">目标：<code>${label}</code></p>` : ''}
 <p style="color:#475569;line-height:1.7;margin:0 0 20px">${esc(msg)}</p>
 ${hint ? `<p style="color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.6;margin:0 0 20px">${esc(hint)}</p>` : ''}
-<p style="margin:0 0 14px"><a id="__gate_back__" href="/" style="color:#2563eb;text-decoration:none">← 退出并返回登录页</a></p>
+<p style="margin:0 0 14px"><a href="/_gate/exit" style="color:#2563eb;text-decoration:none">← 退出并返回登录页</a></p>
 <p style="margin:0;color:#94a3b8;font-size:12px;line-height:1.6">
-若按钮无效，在地址栏 URL 后加 <code style="background:#f1f5f9;padding:1px 5px;border-radius:4px">?_gate_exit=1</code> 回车也可退出。</p>
-<script>
-(function(){
-  var a=document.getElementById('__gate_back__');
-  if(!a) return;
-  a.addEventListener('click',function(e){
-    e.preventDefault();
-    function go(){location.replace('/?_gate_exit='+Date.now());}
-    try{ fetch('/_gate/api/logout',{method:'POST',cache:'no-store',credentials:'same-origin'}).then(go,go); }
-    catch(err){ go(); }
-  });
-})();
-</script>
+也可在地址栏 URL 后加 <code style="background:#f1f5f9;padding:1px 5px;border-radius:4px">?_gate_exit=1</code> 回车退出。</p>
 </body></html>`;
-  return target ? injectExitButton(html, target) : html;
 }
 
 /* ------------------------------------------------------------------ *
