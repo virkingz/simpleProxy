@@ -58,14 +58,54 @@ const AUTH_LOCK_BASE_MS = parseInt(process.env.AUTH_LOCK_BASE_MS || '1000', 10);
 const AUTH_FAIL_WINDOW_MS = parseInt(process.env.AUTH_FAIL_WINDOW_MS || String(15 * 60 * 1000), 10);
 // 计数：ip -> { fails, firstAt, lockedUntil }
 const authFails = new Map();
+// 客户端 IP 解析（用于限速/退避/日志）。
+//
+// 安全要点（有真实依据）：EdgeOne 等 CDN 回源时对 X-Forwarded-For 是**追加**而非覆盖 ——
+//   客户端自带 `XFF: 1.2.3.4` → 回源变成 `XFF: 1.2.3.4,<真实客户端IP>`（官方文档示例：
+//   客户端带入 192.168.1.1 时，回源为 `192.168.1.1,10.1.1.1`）。
+//   因此 **最左侧 = 客户端可任意伪造**，**最右侧 = 代理追加的、可信的**。
+//   早期实现取 `split(',')[0]`（最左）—— 一旦 TRUST_PROXY=true，攻击者每次换一个
+//   伪造值就能获得全新计数桶，退避/限流被彻底绕过（比"共享桶"更危险）。
+//
+// 取值优先级（仅在 TRUST_PROXY=true 时启用，即显式声明"我前面有可信代理"）：
+//   ① `EO-Connecting-IP`：EdgeOne 强制写入、客户端伪造无效，最可信；
+//   ② `X-Forwarded-For` 的**最右侧**：即紧邻网关的那一跳代理写入的值；
+//   ③ `X-Real-IP`：部分反代（nginx/Lucky）会写；
+//   ④ 兜底：TCP 直连地址 `socket.remoteAddress`（直连内网时即真实客户端）。
+// TRUST_PROXY=false（默认）：完全忽略上述头，只用 socket 地址 —— 直连部署下最安全。
+//
+// ⚠ 重要前提：TRUST_PROXY=true 只在「源站只能经可信代理访问」时才安全。
+//   若源站端口也能被直连（绕过 CDN），攻击者可直接自带 XFF 命中 ② —— 此时应改用
+//   TRUST_PROXY=false，或在网络层限制源站只接受来自 CDN 的回源 IP。
 function clientIp(req) {
-  // 网关前面可能有 CDN（EdgeOne）。仅在显式信任时才采信 X-Forwarded-For，
-  // 否则伪造该头即可绕过限速。设 TRUST_PROXY=true 时取最左侧地址。
-  if (process.env.TRUST_PROXY === 'true') {
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (xff) return xff;
+  const direct = (req.socket && req.socket.remoteAddress) || 'unknown';
+  if (process.env.TRUST_PROXY !== 'true') return direct;
+
+  // 只接受「像 IP 的值」，过滤掉换行/分号等可污染日志或计数键的字符
+  const clean = (v) => {
+    const s = String(v || '').trim();
+    return /^[0-9a-fA-F:.]{3,45}$/.test(s) ? s : '';
+  };
+  const h = (n) => clean(req.headers[n]);
+
+  // ① EdgeOne 的连接 IP（客户端无法伪造：它在边缘被覆盖写入）
+  const eo = h('eo-connecting-ip');
+  if (eo) return eo;
+
+  // ② XFF 最右侧（代理追加的最近一跳）
+  const parts = String(req.headers['x-forwarded-for'] || '')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const c = clean(parts[i]);
+    if (c) return c;
   }
-  return (req.socket && req.socket.remoteAddress) || 'unknown';
+
+  // ③ X-Real-IP
+  const xri = h('x-real-ip');
+  if (xri) return xri;
+
+  // ④ 兜底：直连地址（可能是反代自身；总比伪造值可信）
+  return direct;
 }
 function authRec(ip) {
   const now = Date.now();
@@ -780,14 +820,18 @@ app.use((req, res, next) => {
   next();
 });
 
-// 判断当前请求是否经 HTTPS（网关前面可能有 CDN/TLS 终止）
+// 判断当前请求是否经 HTTPS（网关前面可能有 CDN/TLS 终止）。
+// 与 clientIp 同理：X-Forwarded-Proto 是**逐跳追加**的，取**最右侧**（紧邻网关那一跳写的）
+// 才可信；取最左侧会被客户端伪造（HTTP 访问时谎称 https，从而骗到 HSTS / Secure Cookie）。
 function isHttpsReq(req) {
   if (req.socket && req.socket.encrypted) return true;
-  if (process.env.TRUST_PROXY === 'true') {
-    const xf = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-    if (xf) return xf === 'https';
-  }
-  return false;
+  if (process.env.TRUST_PROXY !== 'true') return false;
+  const xf = String(req.headers['x-forwarded-proto'] || '').trim();
+  if (!xf) return false;
+  const parts = xf.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!parts.length) return false;
+  // EdgeOne 的 X-Forwarded-Proto 可能是 https / http / quic（HTTP/3，也是加密传输）
+  return parts[parts.length - 1] === 'https' || parts[parts.length - 1] === 'quic';
 }
 
 // 这些是「网关自身」才该带的安全头。

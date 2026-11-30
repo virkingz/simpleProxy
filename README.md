@@ -196,8 +196,8 @@ GATE_PORT=8080                   # 宿主机映射端口
 | `MAX_SESSIONS` | `2000` | 会话总数硬上限。超过时优先淘汰未认证会话，仍超出则连已登录会话一起按最久未用淘汰，保证内存绝不无界增长 |
 | `SECURITY_HEADERS` | `true` | 是否给**网关自身**页面下发安全响应头（`X-Frame-Options: DENY`、CSP、nosniff、Referrer-Policy、HSTS）。**不会加到被代理的内容上**，透明代理「零改写」不受影响 |
 | `HSTS_MAX_AGE` | `15552000` | HSTS 有效期（秒，默认 180 天）。仅在 HTTPS 请求下下发；设 `0` 关闭 |
-| `TRUST_PROXY` | `false` | 网关前有 CDN/反代时设为 `true`，才会采信 `X-Forwarded-For` / `X-Forwarded-Proto`（影响限速取 IP 与 `Secure` 判定、HSTS）。直连内网时保持 `false`，否则这些头可被伪造 |
-| `COOKIE_SECURE` | `auto` | 会话 Cookie 的 `Secure` 策略。`auto`＝仅 HTTPS 请求加；`true`＝恒加。**仅当你的部署只通过 HTTPS 访问时**才设 `true`；若同时保留 HTTP 直连入口（如 `192.168.x.x:端口`），设 `true` 会导致浏览器拒收 Cookie、HTTP 下无法登录 |
+| `TRUST_PROXY` | `false` | 网关前有**可信**代理（EdgeOne / Lucky / nginx 等）时设为 `true`。开启后才能：① 正确识别客户端真实 IP（**取 `EO-Connecting-IP`，其次 `X-Forwarded-For` 最右侧**，抗伪造）；② 识别 HTTPS 让 HSTS 与 Cookie `Secure` 生效。⚠ 前提：源站端口不能被直连绕过代理。详见下方「客户端 IP 与限速」 |
+| `COOKIE_SECURE` | `auto` | 会话 Cookie 的 `Secure` 策略。`auto`＝仅 HTTPS 请求加（需 `TRUST_PROXY=true` 才能识别 CDN 转发的 HTTPS）；`true`＝恒加。**仅当你的部署只通过 HTTPS 访问时**才设 `true`；若同时保留 HTTP 直连入口（如 `192.168.x.x:端口`），设 `true` 会导致浏览器拒收 Cookie、HTTP 下无法登录 |
 | `NAVIGATE_ENABLED` | `true` | 是否允许**未通过校验**的访客进入界面（输入地址后由浏览器直接跳转）。设 `false` 则未通过校验者会停在令牌页 |
 | `NAVIGATE_ALLOW_PUBLIC` | `false` | 未通过校验者是否允许跳转到任意地址（含域名/公网）。默认 `false`＝**只允许「字面量内网 IP + 显式端口」**（`10./172.16-31./192.168./127.` 及 IPv6 ULA/回环），**任何域名一律拒绝**，避免网关被当作开放重定向/内网探测跳板。**除非你明确需要，否则不要打开** |
 | `NAVIGATE_LOG` | `true` | 是否把每次跳转记入服务端日志（含时间、来源 IP、目标 URL、User-Agent）。**仅记录被放行的请求**（被限流/被拒绝的不记，防止日志洪水） |
@@ -290,6 +290,47 @@ Token 是唯一凭证，因此对**在线爆破**做了防爆破设计（简单�
 - 这些头**不会加到被代理的内容上**（透明代理「零改写」不受影响）。
 - `_gate_sid` 始终带 `HttpOnly` + `SameSite=Lax`；**HTTPS 时**额外带 `Secure`
   （内网 HTTP 直连不带，否则浏览器会拒收该 Cookie）。
+  注意：网关前面有 CDN 时，HTTPS 的识别依赖 `TRUST_PROXY=true`（见上）—— 否则
+  `Secure` 与 HSTS 都不会下发。
+
+### 客户端 IP 与限速（`TRUST_PROXY`）
+
+限速、退避、日志都基于「客户端 IP」。这里的坑在于：**CDN 会改写 `X-Forwarded-For`**。
+
+以 EdgeOne 为例（官网明确说明），对 `X-Forwarded-For` 是**追加**而非覆盖：
+
+```
+客户端自带   X-Forwarded-For: 1.2.3.4
+EdgeOne 回源 X-Forwarded-For: 1.2.3.4,<真实客户端IP>
+                              └ 可伪造 ┘  └ 可信 ┘
+```
+
+- **最左侧 = 客户端可任意伪造**；
+- **最右侧 = 代理追加的，可信**；
+- `EO-Connecting-IP` 由 EdgeOne 在边缘写入，客户端伪造无效 —— **最可信**。
+
+因此本网关在 `TRUST_PROXY=true` 时的取值优先级为：
+
+1. `EO-Connecting-IP`（EdgeOne）
+2. `X-Forwarded-For` **最右侧**
+3. `X-Real-IP`
+4. TCP 直连地址
+
+> 为什么这么在意：早期实现取的是 XFF **最左侧**。一旦开启 `TRUST_PROXY`，攻击者
+> 每次请求换一个伪造值，就能拿到**全新的计数桶**，Token 防爆破退避被彻底绕过 ——
+> 比「共享桶」危险得多。（已修复，并有回归测试锁定。）
+
+**该设 true 还是 false？**
+
+| 你的部署 | 建议 | 原因 |
+| --- | --- | --- |
+| 只经 EdgeOne / Lucky / nginx 访问，源站端口不可直连 | **`false` 也安全但功能受限** → 建议设 `true` | `false` 时所有访客共用边缘节点 IP 的计数桶：一个攻击者触发退避，会把同一边缘下的**所有正常用户一起锁死**；且 HSTS / Cookie `Secure` 不生效 |
+| 源站端口可被直连（能绕过 CDN） | **保持 `false`** | 否则攻击者可自带 `X-Forwarded-For` 直连命中，绕过限速 |
+| 纯内网直连（无代理） | **保持 `false`** | 此时 `socket` 地址就是真实客户端，最准确 |
+
+**结论**：既然你的网关挂在 EdgeOne 后面（源站仅经 CDN 回源）→ **设 `TRUST_PROXY=true`**，
+既拿到准确的分用户限速，又让 HSTS / `Secure` 生效。若源站端口同时也暴露在公网，则应
+改为在网络层限制源站只接受 CDN 回源 IP，再开 `true`。
 
 ## 性能
 

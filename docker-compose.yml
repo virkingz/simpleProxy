@@ -25,8 +25,13 @@ services:
       # 退出代理时是否重置目标的登录态（过期其 Cookie + 清同源 JS 存储）。
       # 开启后，下次代理同一服务会像第一次一样要求登录。
       CLEAR_TARGET_COOKIES_ON_EXIT: "${CLEAR_TARGET_COOKIES_ON_EXIT:-true}"
-      # 网关自身安全响应头（不上到被代理内容）。直连内网时保持 TRUST_PROXY=false。
+      # 网关自身安全响应头（不上到被代理内容）。
       SECURITY_HEADERS: "${SECURITY_HEADERS:-true}"
+      # 前面有可信代理（EdgeOne / Lucky / nginx 等）时设为 true：
+      #   · 才能正确识别客户端真实 IP（取 EO-Connecting-IP / XFF 最右侧，抗伪造）
+      #     —— 否则所有访客共用一个限速桶，一人触发退避会误伤同边缘下所有人；
+      #   · 才能识别 HTTPS（让 HSTS 与 Cookie Secure 生效）。
+      # ⚠ 前提：源站端口不应能被直连绕过代理；能直连就保持 false。
       TRUST_PROXY: "${TRUST_PROXY:-false}"
       # 会话数量上限（防无 Cookie 狂刷 /auth 撑爆内存）
       MAX_PENDING_SESSIONS: "${MAX_PENDING_SESSIONS:-500}"
