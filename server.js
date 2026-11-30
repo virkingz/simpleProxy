@@ -678,7 +678,9 @@ function handleUpgrade(req, socket, head) {
     target: targetOrigin(s.target),
     changeOrigin: true,
     secure: false,
-    agent: agentFor(s.target),     // 与 HTTP 路径一致：https 目标必须用 HTTPS agent
+    // 注意：**不要**给 WS 传 keepAlive agent。
+    // WS 升级要求独占一条 socket，而 keepAlive 池会把"已升级的连接"当成可复用连接，
+    // 语义冲突；且 WS 本就是长连接，池化毫无收益。只给普通 HTTP 用 agentFor。
     headers: { host: `${s.target.host}${s.target.port ? ':' + s.target.port : ''}` },
   });
 }
@@ -701,10 +703,24 @@ proxy.on('proxyRes', (proxyRes, req, res) => {
     console.log(`[transparent] ${req.method} ${req.originalUrl} => ${status} (${ctype || '-'})`);
   }
 
-  // 两者都关（或该类型既不可注入也不可改写）时不必读响应体，直接 pipe
+  // ---- 缓冲策略（重要：区分「文档」与「流」）----
+  // 我们把响应体解开是为了注入退出按钮 / 改写地址，但这要求「收全」。
+  // 判断能否安全收全：
+  //   · 有 content-length        → 大小已知，收全很快，可缓冲改写；
+  //   · HTML / xhtml 文档        → 页面体量有限、且退出按钮只能注入完整文档，可缓冲；
+  //   · 其余（chunked 且非 HTML）→ **视为流**：长轮询 / JSON-RPC 推送 / 日志跟随 /
+  //     终端输出都属此类，上游采用 chunked 就是有意边算边推。
+  //     若强行缓冲到结束，客户端会一直收不到数据 →「接口转圈 / 控制台刷 timeout」
+  //     （真实案例：fnOS 面板文本编辑器打不开、控制台全是 Request timeout）。
+  //     这类一律原样流式透传：**宁可放弃改写，也不能破坏实时性**。
+  //     （代价：这类响应不含退出按钮 —— 但有 ?_gate_exit 逃生舱兜底，见 README。）
+  const hasContentLength = proxyRes.headers['content-length'] !== undefined;
+  const isDoc = /html|xhtml/i.test(ctype);
+  const bufferable = hasContentLength || isDoc;
+
   const willInject = INJECT_EXIT && injectableForButton(ctype);
   const willRewrite = REWRITE_SELF_ORIGIN && rewritableText(ctype);
-  if (canReadBody && (willInject || willRewrite)) {
+  if (canReadBody && bufferable && (willInject || willRewrite)) {
     return handleTextResponse(proxyRes, req, res, req.__gate_target, { inject: willInject });
   }
   // 防共享缓存：代理响应若被 CDN 按 URL 缓存，会导致切换目标串味 / 旧响应固化。
